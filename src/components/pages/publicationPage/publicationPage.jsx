@@ -36,11 +36,27 @@ class publicationPage extends Component {
           key={publication.id}
         >
           <div className="publication-cover">
-            <img
-              src={publication.cover}
-              alt={publication.title}
-              loading="lazy"
-            />
+            <picture>
+              <source
+                srcSet={encodeURI(
+                  "https://assets.csess.workers.dev/images/w_500,h_500,to_avif/" +
+                    publication.cover,
+                )}
+                type="image/avif"
+              />
+              <source
+                srcSet={encodeURI(
+                  "https://assets.csess.workers.dev/images/w_500,h_500,to_webp/" +
+                    publication.cover,
+                )}
+                type="image/webp"
+              />
+              <img
+                src={publication.cover}
+                alt={publication.title}
+                loading="lazy"
+              />
+            </picture>
           </div>
           <div className="description">
             <div className="publication-name">
