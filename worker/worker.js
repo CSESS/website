@@ -12,6 +12,7 @@ const MAX_DIMENSION = 12000;
 const DEFAULT_QUALITY = 80;
 const HOME_IMAGE_WIDTH = 1000;
 const HOME_IMAGE_MIN_BYTES = 32 * 1024;
+const STREAM_MIN_BYTES = 16 * 1024 * 1024;
 const OPTIMIZABLE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const FORMAT_BY_NAME = {
   avif: "image/avif",
@@ -32,10 +33,19 @@ function headersFor(contentType, cacheControl, varyAccept) {
   return headers;
 }
 
-function serveBody(cache, cacheKey, body, contentType, cacheControl, varyAccept = false) {
+function serveBody(
+  cache,
+  cacheKey,
+  body,
+  contentType,
+  cacheControl,
+  varyAccept = false,
+) {
   const headers = headersFor(contentType, cacheControl, varyAccept);
   const res = new Response(body, { headers });
-  cache.put(cacheKey, new Response(body, { headers })).catch((e) => console.error("cache.put", e));
+  cache
+    .put(cacheKey, new Response(body, { headers }))
+    .catch((e) => console.error("cache.put", e));
   return res;
 }
 
@@ -55,9 +65,19 @@ async function transformImage(env, srcBuf, transformOptions, format, quality) {
     if (imgRes.ok && contentType.startsWith("image/")) {
       return { buf: await imgRes.arrayBuffer(), contentType };
     }
-    console.error("images transform non-image response", imgRes.status, contentType);
+    console.error(
+      "images transform non-image response",
+      imgRes.status,
+      contentType,
+    );
   } catch (e) {
-    console.error("images transform failed", transformOptions, format, quality, e?.message || e);
+    console.error(
+      "images transform failed",
+      transformOptions,
+      format,
+      quality,
+      e?.message || e,
+    );
   }
   return null;
 }
@@ -73,7 +93,10 @@ async function getObject(env, key) {
 
 async function putObject(env, key, body, contentType, metadata) {
   try {
-    await env.home.put(key, body, { httpMetadata: { contentType }, customMetadata: metadata });
+    await env.home.put(key, body, {
+      httpMetadata: { contentType },
+      customMetadata: metadata,
+    });
   } catch (e) {
     console.error("r2 put", key, e);
   }
@@ -85,16 +108,23 @@ function parseImageParams(paramPath) {
     .split(/[,\/]+/)
     .map((t) => t.trim())
     .filter(Boolean);
-  const parsed = { width: undefined, height: undefined, format: undefined, quality: DEFAULT_QUALITY };
+  const parsed = {
+    width: undefined,
+    height: undefined,
+    format: undefined,
+    quality: DEFAULT_QUALITY,
+  };
   for (const token of tokens) {
     let m;
     if ((m = /^w_(\d+)$/.exec(token))) {
       const v = Number(m[1]);
-      if (parsed.width !== undefined || v < MIN_DIMENSION || v > MAX_DIMENSION) return null;
+      if (parsed.width !== undefined || v < MIN_DIMENSION || v > MAX_DIMENSION)
+        return null;
       parsed.width = v;
     } else if ((m = /^h_(\d+)$/.exec(token))) {
       const v = Number(m[1]);
-      if (parsed.height !== undefined || v < MIN_DIMENSION || v > MAX_DIMENSION) return null;
+      if (parsed.height !== undefined || v < MIN_DIMENSION || v > MAX_DIMENSION)
+        return null;
       parsed.height = v;
     } else if ((m = /^to_([a-z0-9]+)$/.exec(token))) {
       const format = FORMAT_BY_NAME[m[1]];
@@ -137,14 +167,27 @@ export default {
 
       const obj = await getObject(env, name);
       if (obj) {
-        const contentType = obj.httpMetadata?.contentType ?? "application/octet-stream";
+        const contentType =
+          obj.httpMetadata?.contentType ?? "application/octet-stream";
         const baseType = contentType.split(";")[0].trim().toLowerCase();
-        if (format && OPTIMIZABLE_TYPES.has(baseType) && obj.size >= HOME_IMAGE_MIN_BYTES) {
+        if (
+          format &&
+          OPTIMIZABLE_TYPES.has(baseType) &&
+          obj.size >= HOME_IMAGE_MIN_BYTES
+        ) {
           const optKey = `${CACHE_PREFIX}${url.pathname}?to=${format}`;
           const cached = await getObject(env, optKey);
           if (cached) {
-            const cachedType = cached.httpMetadata?.contentType ?? "application/octet-stream";
-            return serveBody(cache, homeCacheKey, await cached.arrayBuffer(), cachedType, IMMUTABLE, true);
+            const cachedType =
+              cached.httpMetadata?.contentType ?? "application/octet-stream";
+            return serveBody(
+              cache,
+              homeCacheKey,
+              await cached.arrayBuffer(),
+              cachedType,
+              IMMUTABLE,
+              true,
+            );
           }
 
           const srcBuf = await obj.arrayBuffer();
@@ -157,7 +200,9 @@ export default {
           );
           if (transformed) {
             ctx.waitUntil(
-              putObject(env, optKey, transformed.buf, transformed.contentType, { mode: "opt" }),
+              putObject(env, optKey, transformed.buf, transformed.contentType, {
+                mode: "opt",
+              }),
             );
             return serveBody(
               cache,
@@ -170,11 +215,28 @@ export default {
           }
 
           return new Response(srcBuf, {
-            headers: headersFor(contentType, `public, max-age=${FALLBACK_MAX_AGE}`, true),
+            headers: headersFor(
+              contentType,
+              `public, max-age=${FALLBACK_MAX_AGE}`,
+              true,
+            ),
           });
         }
 
-        return serveBody(cache, homeCacheKey, await obj.arrayBuffer(), contentType, IMMUTABLE, true);
+        if (obj.size >= STREAM_MIN_BYTES) {
+          return new Response(obj.body, {
+            headers: headersFor(contentType, IMMUTABLE, true),
+          });
+        }
+
+        return serveBody(
+          cache,
+          homeCacheKey,
+          await obj.arrayBuffer(),
+          contentType,
+          IMMUTABLE,
+          true,
+        );
       }
 
       if (name.startsWith("images/")) {
@@ -183,11 +245,20 @@ export default {
         });
         const contentType = originRes.headers.get("content-type") || "";
         if (!originRes.ok || !contentType.startsWith("image/")) {
-          return new Response(null, { status: originRes.ok ? 404 : originRes.status });
+          return new Response(null, {
+            status: originRes.ok ? 404 : originRes.status,
+          });
         }
         const body = await originRes.arrayBuffer();
         ctx.waitUntil(putObject(env, name, body, contentType, {}));
-        return serveBody(cache, homeCacheKey, body, contentType, IMMUTABLE, true);
+        return serveBody(
+          cache,
+          homeCacheKey,
+          body,
+          contentType,
+          IMMUTABLE,
+          true,
+        );
       }
 
       return new Response(null, { status: 404 });
@@ -225,12 +296,22 @@ export default {
         if (obj) {
           const mode = obj.customMetadata?.mode || "opt";
           const retryAt = Number(obj.customMetadata?.retryAt || 0);
-          const contentType = obj.httpMetadata?.contentType ?? "application/octet-stream";
+          const contentType =
+            obj.httpMetadata?.contentType ?? "application/octet-stream";
           if (mode === "opt") {
-            return serveBody(cache, cacheKey, await obj.arrayBuffer(), contentType, IMMUTABLE);
+            return serveBody(
+              cache,
+              cacheKey,
+              await obj.arrayBuffer(),
+              contentType,
+              IMMUTABLE,
+            );
           }
           if (Date.now() < retryAt) {
-            const remaining = Math.max(60, Math.ceil((retryAt - Date.now()) / 1000));
+            const remaining = Math.max(
+              60,
+              Math.ceil((retryAt - Date.now()) / 1000),
+            );
             return serveBody(
               cache,
               cacheKey,
@@ -261,14 +342,17 @@ export default {
       const srcObj = srcName === null ? null : await getObject(env, srcName);
       if (srcObj) {
         srcBuf = await srcObj.arrayBuffer();
-        srcType = srcObj.httpMetadata?.contentType || "application/octet-stream";
+        srcType =
+          srcObj.httpMetadata?.contentType || "application/octet-stream";
       } else {
         const originRes = await fetch(srcUrl, {
           headers: { Accept: "image/*,*/*;q=0.8" },
         });
         srcType = originRes.headers.get("content-type") || "";
         if (!originRes.ok || !srcType.startsWith("image/")) {
-          return new Response(null, { status: originRes.ok ? 404 : originRes.status });
+          return new Response(null, {
+            status: originRes.ok ? 404 : originRes.status,
+          });
         }
         srcBuf = await originRes.arrayBuffer();
         if (srcName !== null) {
@@ -279,7 +363,8 @@ export default {
       const transformOptions = {};
       if (params.width !== undefined) transformOptions.width = params.width;
       if (params.height !== undefined) transformOptions.height = params.height;
-      if (params.width !== undefined && params.height !== undefined) transformOptions.fit = "cover";
+      if (params.width !== undefined && params.height !== undefined)
+        transformOptions.fit = "cover";
       const transformed = await transformImage(
         env,
         srcBuf,
@@ -298,8 +383,16 @@ export default {
       // Transform failed (free-tier quota 9422, unsupported input, etc.): serve the original
       // and retry the transform after FALLBACK_RETRY_MS.
       const retryAt = String(Date.now() + FALLBACK_RETRY_MS);
-      ctx.waitUntil(putObject(env, r2Key, srcBuf, srcType, { mode: "fallback", retryAt }));
-      return serveBody(cache, cacheKey, srcBuf, srcType, `public, max-age=${FALLBACK_MAX_AGE}`);
+      ctx.waitUntil(
+        putObject(env, r2Key, srcBuf, srcType, { mode: "fallback", retryAt }),
+      );
+      return serveBody(
+        cache,
+        cacheKey,
+        srcBuf,
+        srcType,
+        `public, max-age=${FALLBACK_MAX_AGE}`,
+      );
     }
 
     return Response.redirect(ORIGIN, 301);

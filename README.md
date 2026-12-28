@@ -16,6 +16,6 @@ pnpm preview  # preview the production build
 pnpm format   # run Prettier
 ```
 
-## Images
+## Images and publications
 
-Images (including legacy publication flipbooks) are served and optimized through a Cloudflare Worker at `https://assets.csess.workers.dev`. See [AGENTS.md](AGENTS.md) for the image pipeline, parameters, Worker bindings, and deployment details.
+Images, publication covers, PDFs, and legacy flipbook HTML are served from Cloudflare R2 through the Worker at `https://assets.csess.workers.dev`. Large files stream directly from R2. The legacy SFTP server now keeps only small files; see [AGENTS.md](AGENTS.md) for the storage layout, Worker pipeline, and deployment details.
