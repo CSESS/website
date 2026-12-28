@@ -10,9 +10,19 @@ const CACHE_PREFIX = "_img_cache";
 const MIN_DIMENSION = 1;
 const MAX_DIMENSION = 12000;
 const DEFAULT_QUALITY = 80;
+const PUBLICATION_IMAGE_QUALITY = 90;
 const HOME_IMAGE_WIDTH = 1000;
 const HOME_IMAGE_MIN_BYTES = 32 * 1024;
 const STREAM_MIN_BYTES = 16 * 1024 * 1024;
+const PDF_CACHE_PREFIX = "_pdf_cache/";
+const PDF_PENDING_PREFIX = "_pdf_pending/";
+const PDF_OPT_MIN_BYTES = 1024 * 1024;
+const PDF_OPT_COOLDOWN_MS = 60 * 1000;
+const PDF_OPT_POLL_ATTEMPTS = 4;
+const PDF_OPT_POLL_INTERVAL_MS = 5000;
+const SHORTPIXEL_API = "https://api.shortpixel.com/v2/reducer.php";
+const SHORTPIXEL_CLIENT = "CSW01";
+const PDF_LOSSY_LEVELS = { lossless: 0, lossy: 1, glossy: 2 };
 const OPTIMIZABLE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const FORMAT_BY_NAME = {
   avif: "image/avif",
@@ -102,6 +112,210 @@ async function putObject(env, key, body, contentType, metadata) {
   }
 }
 
+async function deleteObject(env, key) {
+  try {
+    await env.home.delete(key);
+  } catch (e) {
+    console.error("r2 delete", key, e);
+  }
+}
+
+async function serveHomeObject(cache, cacheKey, obj, contentType, varyAccept) {
+  if (obj.size >= STREAM_MIN_BYTES) {
+    return new Response(obj.body, {
+      headers: headersFor(contentType, IMMUTABLE, varyAccept),
+    });
+  }
+  return serveBody(
+    cache,
+    cacheKey,
+    await obj.arrayBuffer(),
+    contentType,
+    IMMUTABLE,
+    varyAccept,
+  );
+}
+
+function servePdfObject(obj, contentType, cacheControl) {
+  return new Response(obj.body, {
+    headers: headersFor(contentType, cacheControl, true),
+  });
+}
+
+function pdfLossyLevel(env) {
+  const level = String(env.PDF_OPT_LEVEL || "glossy").toLowerCase();
+  return level in PDF_LOSSY_LEVELS ? PDF_LOSSY_LEVELS[level] : 2;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function requestShortPixelPdf(env, sourceUrl, lossy, refresh = 0) {
+  try {
+    const res = await fetch(SHORTPIXEL_API, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        key: env.SHORTPIXEL_API_KEY,
+        plugin_version: SHORTPIXEL_CLIENT,
+        lossy,
+        wait: 0,
+        refresh,
+        urllist: [sourceUrl],
+      }),
+    });
+    if (!res.ok) {
+      console.error("shortpixel http", res.status);
+      return { type: "retry" };
+    }
+    const data = await res.json();
+    const item = Array.isArray(data) ? data[0] : data;
+    const code = Number(item?.Status?.Code);
+    const message = item?.Status?.Message || "";
+    if (code === 2) {
+      const urlField = lossy > 0 ? "LossyURL" : "LosslessURL";
+      const sizeField = lossy > 0 ? "LossySize" : "LosslessSize";
+      const optUrl = item?.[urlField];
+      const optSize = Number(item?.[sizeField]);
+      if (
+        !optUrl ||
+        optUrl === "NA" ||
+        optUrl === "NC" ||
+        optUrl === item?.OriginalURL ||
+        !Number.isFinite(optSize) ||
+        optSize <= 0
+      ) {
+        return { type: "unchanged", message };
+      }
+      return { type: "done", url: optUrl, size: optSize, message };
+    }
+    if (code === 1) return { type: "pending", message };
+    if ([-111, -201, -202, -206].includes(code)) {
+      return { type: "unsupported", code, message };
+    }
+    return { type: "retry", code, message };
+  } catch (e) {
+    console.error("shortpixel request failed", e?.message || e);
+    return { type: "retry" };
+  }
+}
+
+async function markPdfOptimizationSkipped(
+  env,
+  optKey,
+  pendingKey,
+  obj,
+  lossy,
+  reason,
+) {
+  await putObject(env, optKey, "", "application/octet-stream", {
+    mode: "skip",
+    sourceEtag: obj.etag,
+    lossy: String(lossy),
+    reason: String(reason || ""),
+  });
+  await deleteObject(env, pendingKey);
+}
+
+async function storeShortPixelPdf(env, optKey, pendingKey, obj, result, lossy) {
+  if (result.size >= obj.size) {
+    await markPdfOptimizationSkipped(
+      env,
+      optKey,
+      pendingKey,
+      obj,
+      lossy,
+      "no_gain",
+    );
+    return null;
+  }
+  try {
+    const res = await fetch(result.url);
+    const type = (res.headers.get("content-type") || "").toLowerCase();
+    if (
+      !res.ok ||
+      !res.body ||
+      (type &&
+        !type.includes("pdf") &&
+        !type.startsWith("application/octet-stream"))
+    ) {
+      console.error("shortpixel download failed", res.status, type);
+      return null;
+    }
+    await env.home.put(optKey, res.body, {
+      httpMetadata: { contentType: "application/pdf" },
+      customMetadata: {
+        mode: "opt",
+        sourceEtag: obj.etag,
+        lossy: String(lossy),
+        sourceSize: String(obj.size),
+        optimizedSize: String(result.size),
+      },
+    });
+    await deleteObject(env, pendingKey);
+    console.log("pdf optimized", optKey, obj.size, "->", result.size);
+    return { size: result.size };
+  } catch (e) {
+    console.error("shortpixel store failed", e?.message || e);
+    return null;
+  }
+}
+
+async function applyShortPixelResult(
+  env,
+  optKey,
+  pendingKey,
+  obj,
+  result,
+  lossy,
+) {
+  if (result.type === "done") {
+    return storeShortPixelPdf(env, optKey, pendingKey, obj, result, lossy);
+  }
+  if (result.type === "unchanged" || result.type === "unsupported") {
+    await markPdfOptimizationSkipped(
+      env,
+      optKey,
+      pendingKey,
+      obj,
+      lossy,
+      result.code || result.type,
+    );
+    return null;
+  }
+  if (result.type === "retry") {
+    console.error("shortpixel retry", result.code, result.message);
+  }
+  await putObject(env, pendingKey, "1", "text/plain", {
+    t: String(Date.now()),
+    sourceEtag: obj.etag,
+    lossy: String(lossy),
+  });
+  return null;
+}
+
+async function pollShortPixelPdf(
+  env,
+  optKey,
+  pendingKey,
+  obj,
+  sourceUrl,
+  lossy,
+) {
+  for (let i = 0; i < PDF_OPT_POLL_ATTEMPTS; i++) {
+    await sleep(PDF_OPT_POLL_INTERVAL_MS);
+    const result = await requestShortPixelPdf(env, sourceUrl, lossy);
+    if (!result || result.type === "retry") return;
+    if (result.type === "pending") continue;
+    await applyShortPixelResult(env, optKey, pendingKey, obj, result, lossy);
+    return;
+  }
+}
+
 // ShortPixel-style path params, e.g. "h_500,w_500,to_avif/" -> Cloudflare Images transform options.
 function parseImageParams(paramPath) {
   const tokens = paramPath
@@ -151,11 +365,20 @@ export default {
     if (url.pathname.startsWith("/home/")) {
       const format = preferredImageFormat(request.headers.get("Accept"));
       const homeUrl = new URL(url);
-      if (format) homeUrl.searchParams.set("to", format);
+      if (format) {
+        homeUrl.searchParams.set("to", format);
+        if (url.pathname.startsWith("/home/publication/")) {
+          homeUrl.searchParams.set("q", String(PUBLICATION_IMAGE_QUALITY));
+        }
+      }
       const homeCacheKey = new Request(homeUrl.toString(), { method: "GET" });
 
       const hit = await cache.match(homeCacheKey);
-      if (hit) return hit;
+      const isPdfPath = url.pathname.toLowerCase().endsWith(".pdf");
+      const hitType = (hit?.headers.get("content-type") || "").toLowerCase();
+      if (hit && !isPdfPath && !hitType.startsWith("application/pdf")) {
+        return hit;
+      }
 
       const encodedPath = url.pathname.slice("/home/".length);
       let name;
@@ -170,12 +393,108 @@ export default {
         const contentType =
           obj.httpMetadata?.contentType ?? "application/octet-stream";
         const baseType = contentType.split(";")[0].trim().toLowerCase();
+        const isPdf =
+          baseType === "application/pdf" || name.toLowerCase().endsWith(".pdf");
+        const isRaw = url.searchParams.get("raw") === "1";
+        if (isPdf) {
+          if (isRaw) return servePdfObject(obj, contentType, "no-store");
+          const lossy = pdfLossyLevel(env);
+          const optKey = `${PDF_CACHE_PREFIX}${name}`;
+          const pendingKey = `${PDF_PENDING_PREFIX}${name}`;
+          const cached = await getObject(env, optKey);
+          const cachedMeta = cached?.customMetadata || {};
+          const cachedLevel =
+            cachedMeta.lossy === undefined ? lossy : Number(cachedMeta.lossy);
+          const cacheCurrent =
+            Boolean(cached) &&
+            cachedMeta.sourceEtag === obj.etag &&
+            cachedLevel === lossy;
+          if (cacheCurrent) {
+            if (cachedMeta.mode === "skip") {
+              return servePdfObject(obj, contentType, IMMUTABLE);
+            }
+            const cachedType =
+              cached.httpMetadata?.contentType ?? "application/pdf";
+            return servePdfObject(cached, cachedType, IMMUTABLE);
+          }
+          if (!env.SHORTPIXEL_API_KEY || obj.size < PDF_OPT_MIN_BYTES) {
+            return servePdfObject(obj, contentType, IMMUTABLE);
+          }
+          const pending = await getObject(env, pendingKey);
+          const pendingMeta = pending?.customMetadata || {};
+          const pendingFresh =
+            pendingMeta.sourceEtag === obj.etag &&
+            Number(pendingMeta.lossy) === lossy;
+          const recentlyPolled =
+            pendingFresh &&
+            Date.now() - Number(pendingMeta.t || 0) < PDF_OPT_COOLDOWN_MS;
+          if (!recentlyPolled) {
+            const rawUrl = new URL(url.pathname, url.origin);
+            rawUrl.searchParams.set("raw", "1");
+            rawUrl.searchParams.set("v", obj.etag || "");
+            const sourceUrl = rawUrl.toString();
+            const refresh = !pendingFresh && cached && !cacheCurrent ? 1 : 0;
+            const result = await requestShortPixelPdf(
+              env,
+              sourceUrl,
+              lossy,
+              refresh,
+            );
+            if (result?.type === "done") {
+              const stored = await applyShortPixelResult(
+                env,
+                optKey,
+                pendingKey,
+                obj,
+                result,
+                lossy,
+              );
+              if (stored) {
+                const optimized = await getObject(env, optKey);
+                if (optimized) {
+                  return servePdfObject(
+                    optimized,
+                    "application/pdf",
+                    IMMUTABLE,
+                  );
+                }
+              }
+            } else if (result) {
+              await applyShortPixelResult(
+                env,
+                optKey,
+                pendingKey,
+                obj,
+                result,
+                lossy,
+              );
+              if (result.type === "pending") {
+                ctx.waitUntil(
+                  pollShortPixelPdf(
+                    env,
+                    optKey,
+                    pendingKey,
+                    obj,
+                    sourceUrl,
+                    lossy,
+                  ),
+                );
+              }
+            }
+          }
+          return servePdfObject(obj, contentType, "no-store");
+        }
         if (
           format &&
           OPTIMIZABLE_TYPES.has(baseType) &&
           obj.size >= HOME_IMAGE_MIN_BYTES
         ) {
-          const optKey = `${CACHE_PREFIX}${url.pathname}?to=${format}`;
+          const isPublicationImage = name.startsWith("publication/");
+          const imageQuality = isPublicationImage
+            ? PUBLICATION_IMAGE_QUALITY
+            : DEFAULT_QUALITY;
+          const cacheQuality = isPublicationImage ? `&q=${imageQuality}` : "";
+          const optKey = `${CACHE_PREFIX}${url.pathname}?to=${format}${cacheQuality}`;
           const cached = await getObject(env, optKey);
           if (cached) {
             const cachedType =
@@ -196,7 +515,7 @@ export default {
             srcBuf,
             { width: HOME_IMAGE_WIDTH },
             FORMAT_BY_NAME[format],
-            DEFAULT_QUALITY,
+            imageQuality,
           );
           if (transformed) {
             ctx.waitUntil(
@@ -223,20 +542,7 @@ export default {
           });
         }
 
-        if (obj.size >= STREAM_MIN_BYTES) {
-          return new Response(obj.body, {
-            headers: headersFor(contentType, IMMUTABLE, true),
-          });
-        }
-
-        return serveBody(
-          cache,
-          homeCacheKey,
-          await obj.arrayBuffer(),
-          contentType,
-          IMMUTABLE,
-          true,
-        );
+        return serveHomeObject(cache, homeCacheKey, obj, contentType, true);
       }
 
       if (name.startsWith("images/")) {

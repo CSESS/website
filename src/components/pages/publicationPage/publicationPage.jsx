@@ -4,6 +4,8 @@ import Loader from "../../loader";
 
 import "./publicationPage.css";
 
+const PUBLICATION_IMAGE_QUALITY = 90;
+
 class publicationPage extends Component {
   constructor(props) {
     super(props);
@@ -39,14 +41,14 @@ class publicationPage extends Component {
             <picture>
               <source
                 srcSet={encodeURI(
-                  "https://assets.csess.workers.dev/images/w_500,h_500,to_avif/" +
+                  `https://assets.csess.workers.dev/images/w_500,h_500,q_${PUBLICATION_IMAGE_QUALITY},to_avif/` +
                     publication.cover,
                 )}
                 type="image/avif"
               />
               <source
                 srcSet={encodeURI(
-                  "https://assets.csess.workers.dev/images/w_500,h_500,to_webp/" +
+                  `https://assets.csess.workers.dev/images/w_500,h_500,q_${PUBLICATION_IMAGE_QUALITY},to_webp/` +
                     publication.cover,
                 )}
                 type="image/webp"

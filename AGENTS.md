@@ -16,6 +16,8 @@ Requires Node.js and pnpm.
 - `pnpm preview` — serve the production build
 - `pnpm format` — run Prettier
 
+The production frontend is deployed to the legacy host over SFTP: run `pnpm build`, then `rclone copy build csess:public_html` using the `csess:` remote, and verify the live site/assets afterward. The Cloudflare Worker is deployed separately (`worker/worker.js`).
+
 There is no lint or test script wired up runnable out of the box; `package.json` has an old CRA `jest`/`eslintConfig` block that is not used by the Vite toolchain.
 
 ## Layout
@@ -68,15 +70,33 @@ Defined in `src/components/main.jsx`:
 - The legacy SFTP server (`sftp.su.hkust.edu.hk`, rclone remote `csess:`, path `public_html/home/publication/`) has a 1 GB quota and keeps only small files (<1 MiB, plus notes). Files ≥1 MiB were deleted after migration and each affected folder contains `README_MOVED_TO_R2.txt` listing the removed files and their Worker URLs.
 - The DB is not exposed remotely; the SFTP `csess:` remote can read `public_html/api/*.php` (DB config in `public_html/api/config/config.php`).
 
+## PDF optimization (Cloudflare Worker)
+
+PDFs served from `/home/<path>` (at least 1 MiB, `PDF_OPT_MIN_BYTES`) are optimized on demand by the Worker through the ShortPixel Reducer API and cached permanently in R2. PDFs are streamed directly from R2 rather than stored in `caches.default` so previously cached original PDFs cannot mask optimized copies.
+
+### Configuration
+
+- Worker secret `SHORTPIXEL_API_KEY` (required; without it PDFs are served unchanged).
+- Optional Worker variable `PDF_OPT_LEVEL`: `lossless` (0), `lossy` (1) or `glossy` (2, default).
+
+### Flow and cache keys
+
+- `_pdf_cache/<path>` holds the optimized PDF (`customMetadata.mode = "opt"`, `sourceEtag`, `lossy`, `sourceSize`, `optimizedSize`). It is served with `Cache-Control: public, max-age=31536000, immutable` when its `sourceEtag` and `lossy` level match the original R2 object; otherwise optimization is triggered again.
+- If the ShortPixel result is not smaller, `unchanged` (missing/`NA`/`NC` optimized URL, optimized URL same as original, or no positive size), or permanently unsupported (`-111` too big, `-201`/`-202` unsupported, `-206` password-protected), an empty `_pdf_cache/<path>` object with `customMetadata.mode = "skip"` and a `reason` is stored and the original is served with immutable caching. Delete that object to retry optimization.
+- While optimization is pending or the API fails, the original PDF is streamed with `Cache-Control: no-store` so browsers do not retain an unoptimized copy. `_pdf_pending/<path>` (`t`, `sourceEtag`, `lossy`) throttles API calls to one per 60 seconds (`PDF_OPT_COOLDOWN_MS`); pending results are also polled in the background up to 4 times at 5-second intervals per request (`PDF_OPT_POLL_ATTEMPTS`, `PDF_OPT_POLL_INTERVAL_MS`).
+- The Worker sends ShortPixel the public original URL `.../home/<path>?raw=1&v=<etag>` (`raw=1` bypasses lookup and optimization entirely, preventing recursion; `v` makes a changed source a distinct ShortPixel URL). ShortPixel returns `LossyURL`/`LossySize` for `lossy`/`glossy` and `LosslessURL`/`LosslessSize` for `lossless`; the Worker downloads the result and stores it in `_pdf_cache/`. `refresh=1` is sent only for the initial request when a stale `_pdf_cache/` entry exists and no fresh `_pdf_pending/` marker is present; background polling and later polls send `refresh=0` so ShortPixel completes the existing job instead of restarting it.
+- ShortPixel's input limit can be below the 121.5 MB 2025-2026 journal; it returns `-111` and gets a skip marker, so the original is served. Glossy conversions may also return `unchanged` (as of the initial rollout: 2023-24 journal, 2024-25 journal, and 2017-18 newsletter 1), which fall back to the original full-quality PDF. To clear old `caches.default` entries from before PDF optimization existed, delete the cached `/home/publication/*` entries or purge the zone cache after deployment.
+
 ## Image pipeline (Cloudflare Worker)
 
-The Worker source is [`worker/worker.js`](worker/worker.js), deployed as the `assets` Worker (`assets.csess.workers.dev`). It is independent of the React build — deploy via Wrangler when changes are made.
+The Worker source is [`worker/worker.js`](worker/worker.js), deployed as the `assets` Worker (`assets.csess.workers.dev`). It is independent of the React build — deploying the site over SFTP does not update the Worker. Deploy by pasting `worker/worker.js` into the Cloudflare dashboard quick editor for `assets` and clicking Deploy (or use Wrangler when authenticated to the CSESS account).
 
 ### Bindings and settings
 
 - R2 bucket binding `home` → bucket `csess`
 - Images binding `IMAGES`
 - Compatibility date `2025-05-14`
+- ShortPixel secret `SHORTPIXEL_API_KEY` and optional var `PDF_OPT_LEVEL` (see PDF optimization above)
 
 Equivalent `wrangler.toml` (for `wrangler deploy` from `worker/`):
 
@@ -84,6 +104,9 @@ Equivalent `wrangler.toml` (for `wrangler deploy` from `worker/`):
 name = "assets"
 main = "worker.js"
 compatibility_date = "2025-05-14"
+
+[vars]
+PDF_OPT_LEVEL = "glossy"
 
 [[r2_buckets]]
 binding = "home"
@@ -93,12 +116,14 @@ bucket_name = "csess"
 binding = "IMAGES"
 ```
 
+`SHORTPIXEL_API_KEY` is a secret and must be set with `wrangler secret put SHORTPIXEL_API_KEY` (or in the dashboard); do not commit it. `PDF_OPT_LEVEL` may be omitted, since the Worker defaults to `glossy`.
+
 The Images binding works on the Cloudflare Images free plan (5,000 unique transformations per month); this site uses far fewer.
 
 ### Endpoints
 
-- `/home/<path>` serves files from the `csess` R2 bucket. Image files under `/home/images/...` that are missing from the bucket are mirrored on demand from `https://csess.su.hkust.edu.hk/home/images/...`. Legacy publications stored in the bucket (for example `/home/publication/1617/journal/index.html`) are served directly from R2; the bucket's r2.dev endpoint is retired. Objects of at least 16 MiB (`STREAM_MIN_BYTES`) are streamed directly from `obj.body` instead of being buffered with `arrayBuffer()` or stored in `caches.default`, keeping large PDFs (such as the 121.5 MB 2025-2026 journal) within the Worker's memory limit.
-- Images served from `/home/...` (JPEG, PNG, WebP, at least 32 KB) are optimized automatically based on the request's `Accept` header: browsers that accept AVIF or WebP get that format at up to 1000 px wide (aspect ratio preserved, quality 80); other clients and transform failures get the original. Optimized files are cached in R2 under `_img_cache/` and the response carries `Vary: Accept`. This is what shrinks the legacy flipbook pages (for example `/home/publication/1617/journal/pages/2.jpg`, ~3 MB → ~250 KB).
+- `/home/<path>` serves files from the `csess` R2 bucket. Image files under `/home/images/...` that are missing from the bucket are mirrored on demand from `https://csess.su.hkust.edu.hk/home/images/...`. Legacy publications stored in the bucket (for example `/home/publication/1617/journal/index.html`) are served directly from R2; the bucket's r2.dev endpoint is retired. PDF objects stream directly from `obj.body` (never `arrayBuffer()` or `caches.default`) and are optimized via ShortPixel when configured; see PDF optimization above. Other objects of at least 16 MiB (`STREAM_MIN_BYTES`) are also streamed directly from `obj.body` instead of being buffered with `arrayBuffer()` or stored in `caches.default`, keeping large files within the Worker's memory limit.
+- Images served from `/home/...` (JPEG, PNG, WebP, at least 32 KB) are optimized automatically based on the request's `Accept` header: browsers that accept AVIF or WebP get that format at up to 1000 px wide (aspect ratio preserved, quality 80; publication images under `publication/` use glossy quality 90 via `PUBLICATION_IMAGE_QUALITY`); other clients and transform failures get the original. Optimized files are cached in R2 under `_img_cache/` (`?to=<format>`, plus `&q=90` for publication images) and the response carries `Vary: Accept`; edge cache keys for `/home/publication/...` image requests also include `q=90` so older quality-80 entries are bypassed. This shrinks the legacy flipbook pages (for example `/home/publication/1617/newsletter1/pages/2.jpg`, 2.6 MB → ~304 KB AVIF at quality 90); small thumbnails/icons under 32 KB are served unchanged. Publication cover variants on the publication page request `/images/...` with `q_90` explicitly.
 - `/images/<params>/<source-url>` returns an optimized version of a source image.
 - Any other path redirects (301) to `https://csess.su.hkust.edu.hk`.
 
@@ -124,4 +149,5 @@ When both width and height are given, the image is center-cropped to fill the bo
 - Optimization uses the Cloudflare Images binding. Results are cached at the edge (`caches.default`) and permanently in R2 under `_img_cache/`.
 - If a transform fails (for example, the free-tier transformation quota is reached), the original image is served and cached as a fallback (1 hour TTL), and the transform is retried after 6 hours.
 - Large `/home/<path>` objects (≥16 MiB) bypass `caches.default` and stream from `obj.body`; do not revert to `arrayBuffer()` for them, or the Worker fails with `error code: 1102` on the 121.5 MB journal PDF.
+- PDF responses bypass `caches.default` entirely so old cached originals do not mask ShortPixel-optimized copies; browser caching comes from `Cache-Control` on the streamed response.
 - To force an image variant to be regenerated, delete its object under `_img_cache/` in the `csess` bucket. As a shortcut, requesting any URL whose path contains `Van.jpg` purges that variant from both cache layers before re-fetching it.
