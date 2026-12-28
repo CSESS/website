@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "dependencies": {
-    "@types/react": "^19.1.4",
-    "@types/react-dom": "^19.1.5",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "react-router-dom": "^7.6.0"
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.8"
   },
   "scripts": {
     "dev": "vite",
@@ -58,12 +58,21 @@
     "extends": "react-app"
   },
   "devDependencies": {
-    "@vitejs/plugin-legacy": "^6.1.1",
-    "@vitejs/plugin-react": "^4.4.1",
-    "core-js": "^3.42.0",
+    "@vitejs/plugin-legacy": "^6.1.2",
+    "@vitejs/plugin-react": "^4.7.0",
+    "core-js": "^3.52.0",
     "prettier": "3.5.3",
-    "vite": "^6.3.5",
-    "vite-plugin-pwa": "^1.0.0"
+    "terser": "^5.51.4",
+    "vite": "^6.4.6",
+    "vite-plugin-pwa": "^1.3.0",
+    "workbox-build": "^7.4.1",
+    "workbox-window": "^7.4.1"
+  },
+  "pnpm": {
+    "overrides": {
+      "workbox-build>glob": "^14.0.6",
+      "glob>minimatch": "^11.0.8"
+    }
   },
   "browserslist": {
     "production": [
